@@ -1,0 +1,21 @@
+# binaries
+bin/
+*.exe
+
+# env
+.env
+.env.local
+
+# terraform
+.terraform/
+*.tfstate
+*.tfstate.backup
+*.tfvars
+
+# os
+.DS_Store
+
+# IDE
+.idea/
+.vscode/
+EOF

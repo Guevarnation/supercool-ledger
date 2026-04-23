@@ -1,0 +1,14 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(go test *)",
+      "Bash(go get *)",
+      "Bash(docker info *)",
+      "Bash(awk '/^## 4|^# 4|^### 4|^§ 4|^## §4|^## Section 4/,/^## [0-9]/' /Users/guevara/PROG/supercool-ledger/DESIGN.md)",
+      "Bash(awk '/^## 4\\\\. Data model/,/^## 5\\\\./' /Users/guevara/PROG/supercool-ledger/DESIGN.md)",
+      "Bash(awk '/^## 6\\\\./,/^## 7\\\\./' /Users/guevara/PROG/supercool-ledger/DESIGN.md)",
+      "Bash(gofmt -l /Users/guevara/PROG/supercool-ledger/cmd/api/main.go)",
+      "Bash(echo \"--- EXIT: $?\")"
+    ]
+  }
+}
