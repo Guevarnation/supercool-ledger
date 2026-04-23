@@ -26,6 +26,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/guevarnation/supercool-ledger/internal/idempotency"
 	"github.com/guevarnation/supercool-ledger/internal/ledger"
 	"github.com/guevarnation/supercool-ledger/internal/money"
 )
@@ -37,6 +38,7 @@ func RunSuite(t *testing.T, factory func() ledger.Store) {
 	t.Run("CreateAccount_RoundTrip", func(t *testing.T) { testCreateAccountRoundTrip(t, factory()) })
 	t.Run("GetAccount_NotFound", func(t *testing.T) { testGetAccountNotFound(t, factory()) })
 	t.Run("AccountBalance_FreshIsZero", func(t *testing.T) { testFreshBalanceIsZero(t, factory()) })
+	t.Run("AccountWithBalance", func(t *testing.T) { testAccountWithBalance(t, factory()) })
 	t.Run("PostTransfer_HappyPath", func(t *testing.T) { testPostTransferHappyPath(t, factory()) })
 	t.Run("PostTransfer_InsufficientFunds", func(t *testing.T) { testInsufficientFunds(t, factory()) })
 	t.Run("PostTransfer_SystemMayGoNegative", func(t *testing.T) { testSystemMayGoNegative(t, factory()) })
@@ -101,7 +103,7 @@ func canonicalBodyFor(t *testing.T, key, from, to string, amount money.Money) []
 		`{"idempotency_key":%q,"from_account_id":%q,"to_account_id":%q,"amount_minor":%d,"currency":%q}`,
 		key, from, to, amount.Minor(), amount.Currency(),
 	)
-	c, err := ledger.CanonicalJSON([]byte(raw))
+	c, err := idempotency.CanonicalJSON([]byte(raw))
 	if err != nil {
 		t.Fatalf("canonicalize body: %v", err)
 	}
@@ -203,6 +205,80 @@ func testFreshBalanceIsZero(t *testing.T, s ledger.Store) {
 	}
 	if bal.Currency() != "USD" {
 		t.Fatalf("expected USD currency on balance, got %q", bal.Currency())
+	}
+}
+
+// testAccountWithBalance exercises the single-query atomic read contract from
+// DESIGN.md §7 (GET /accounts/{id} returns metadata and balance together, not
+// two separate reads). Covers: funded account returns correct balance paired
+// with the right metadata; zero-balance account with no entries returns a
+// zero Money in the account's currency; unknown id returns ErrAccountNotFound.
+func testAccountWithBalance(t *testing.T, s ledger.Store) {
+	ctx, cancel := newCtx(t)
+	defer cancel()
+
+	// Funded account: seed 1000 into A, then move 300 A→B. A's balance should
+	// be 700 and B's 300; each read must also return the original metadata
+	// that CreateAccount produced (owner, currency, type, id).
+	sys := createAccount(t, ctx, s, newOwnerID(), "USD", ledger.AccountTypeSystem)
+	ownerA := newOwnerID()
+	ownerB := newOwnerID()
+	a := createAccount(t, ctx, s, ownerA, "USD", ledger.AccountTypeUser)
+	b := createAccount(t, ctx, s, ownerB, "USD", ledger.AccountTypeUser)
+
+	postTransfer(t, ctx, s, "seed-a", sys.ID, a.ID, mustMoney(t, 1000, "USD"))
+	postTransfer(t, ctx, s, "a-to-b", a.ID, b.ID, mustMoney(t, 300, "USD"))
+
+	gotA, balA, err := s.AccountWithBalance(ctx, a.ID)
+	if err != nil {
+		t.Fatalf("AccountWithBalance(A): %v", err)
+	}
+	if gotA.ID != a.ID || gotA.OwnerID != ownerA || gotA.Currency != "USD" || gotA.Type != ledger.AccountTypeUser {
+		t.Fatalf("AccountWithBalance(A) returned wrong metadata: got=%+v want id=%q owner=%q currency=USD type=user",
+			gotA, a.ID, ownerA)
+	}
+	if balA.Minor() != 700 {
+		t.Fatalf("AccountWithBalance(A) balance = %d, want 700", balA.Minor())
+	}
+	if balA.Currency() != "USD" {
+		t.Fatalf("AccountWithBalance(A) balance currency = %q, want USD", balA.Currency())
+	}
+
+	gotB, balB, err := s.AccountWithBalance(ctx, b.ID)
+	if err != nil {
+		t.Fatalf("AccountWithBalance(B): %v", err)
+	}
+	if gotB.ID != b.ID || gotB.OwnerID != ownerB {
+		t.Fatalf("AccountWithBalance(B) returned wrong metadata: got=%+v want id=%q owner=%q",
+			gotB, b.ID, ownerB)
+	}
+	if balB.Minor() != 300 {
+		t.Fatalf("AccountWithBalance(B) balance = %d, want 300", balB.Minor())
+	}
+
+	// Zero-balance account: account exists, but has no entries. The LEFT JOIN
+	// + COALESCE must yield 0 (not ErrAccountNotFound).
+	ownerZ := newOwnerID()
+	z := createAccount(t, ctx, s, ownerZ, "USD", ledger.AccountTypeUser)
+	gotZ, balZ, err := s.AccountWithBalance(ctx, z.ID)
+	if err != nil {
+		t.Fatalf("AccountWithBalance(zero-balance account): %v", err)
+	}
+	if gotZ.ID != z.ID || gotZ.OwnerID != ownerZ {
+		t.Fatalf("AccountWithBalance(Z) returned wrong metadata: got=%+v", gotZ)
+	}
+	if !balZ.IsZero() {
+		t.Fatalf("AccountWithBalance(Z) balance = %s, want zero", balZ)
+	}
+	if balZ.Currency() != "USD" {
+		t.Fatalf("AccountWithBalance(Z) balance currency = %q, want USD", balZ.Currency())
+	}
+
+	// Missing-account case: a well-formed but never-created UUID must surface
+	// as ErrAccountNotFound, matching GetAccount's behavior.
+	_, _, err = s.AccountWithBalance(ctx, "00000000-0000-0000-0000-000000000099")
+	if !errors.Is(err, ledger.ErrAccountNotFound) {
+		t.Fatalf("AccountWithBalance(missing): expected ErrAccountNotFound, got %v", err)
 	}
 }
 
@@ -494,9 +570,11 @@ func testIdempotencyResponseBodyByteIdentity(t *testing.T, s ledger.Store) {
 	if !strings.Contains(rb, "9007199254740993") {
 		t.Errorf("response body missing exact integer literal 9007199254740993; got %s", rb)
 	}
-	// Isolate each amount_minor token and assert it's an integer literal —
+	// Isolate each entry's nested amount_minor token and assert it's an
+	// integer literal. The canonical response shape is
+	// {"entries":[{...,"amount":{"amount_minor":N,"currency":"USD"},...}]} —
 	// scanning the whole body would false-positive on `created_at` (contains
-	// '.') and field names containing 'e'.
+	// '.') and field names containing 'e', so we walk JSON explicitly.
 	var top map[string]json.RawMessage
 	if err := json.Unmarshal(fresh.ResponseBody, &top); err != nil {
 		t.Fatalf("unmarshal response body: %v", err)
@@ -506,16 +584,20 @@ func testIdempotencyResponseBodyByteIdentity(t *testing.T, s ledger.Store) {
 		t.Fatalf("unmarshal entries: %v", err)
 	}
 	for i, e := range entries {
-		tok := string(e["amount_minor"])
+		var amt map[string]json.RawMessage
+		if err := json.Unmarshal(e["amount"], &amt); err != nil {
+			t.Fatalf("entries[%d] amount not object: %v", i, err)
+		}
+		tok := string(amt["amount_minor"])
 		if strings.ContainsAny(tok, ".eE\"") {
-			t.Errorf("entries[%d].amount_minor token = %s; must be an integer literal", i, tok)
+			t.Errorf("entries[%d].amount.amount_minor token = %s; must be an integer literal", i, tok)
 		}
 		var got int64
-		if err := json.Unmarshal(e["amount_minor"], &got); err != nil {
-			t.Fatalf("entries[%d] amount_minor not int64: %v", i, err)
+		if err := json.Unmarshal(amt["amount_minor"], &got); err != nil {
+			t.Fatalf("entries[%d] amount.amount_minor not int64: %v", i, err)
 		}
 		if got != largeAmount {
-			t.Errorf("entries[%d].amount_minor = %d, want %d", i, got, largeAmount)
+			t.Errorf("entries[%d].amount.amount_minor = %d, want %d", i, got, largeAmount)
 		}
 	}
 }
@@ -1039,7 +1121,7 @@ func testConcurrencyTorture(t *testing.T, s ledger.Store) {
 						return
 					}
 					key := fmt.Sprintf("g%d-op%d", g, op)
-					body, err := ledger.CanonicalJSON([]byte(fmt.Sprintf(
+					body, err := idempotency.CanonicalJSON([]byte(fmt.Sprintf(
 						`{"idempotency_key":%q,"from_account_id":%q,"to_account_id":%q,"amount_minor":%d,"currency":%q}`,
 						key, accounts[fromIdx].ID, accounts[toIdx].ID, amt, currency,
 					)))

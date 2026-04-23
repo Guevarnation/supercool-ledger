@@ -9,9 +9,21 @@ import (
 
 	"github.com/google/uuid"
 
+	"github.com/guevarnation/supercool-ledger/internal/idempotency"
 	"github.com/guevarnation/supercool-ledger/internal/metrics"
 	"github.com/guevarnation/supercool-ledger/internal/money"
 )
+
+// IsReplay reports whether tr — returned by Transfer/Deposit/Withdraw — is
+// an idempotency replay of a previously successful post rather than a
+// freshly created transfer. The heuristic compares tr.CreatedAt against the
+// call start time (minus replayTolerance) and exists so callers that need
+// to distinguish replays (e.g. the HTTP logging layer tagging the request
+// outcome) don't have to duplicate the rule. It is load-bearing only for
+// observability; correctness does not depend on it.
+func IsReplay(callStart time.Time, tr Transfer) bool {
+	return tr.CreatedAt.Before(callStart.Add(-replayTolerance))
+}
 
 // replayTolerance is the slop given to the replay-detection heuristic.
 // We call a returned Transfer a "replay" when its CreatedAt predates the
@@ -213,6 +225,25 @@ func (s *Service) GetBalance(ctx context.Context, caller CallerContext, id strin
 	return s.store.AccountBalance(ctx, id)
 }
 
+// GetAccountWithBalance returns the account metadata and its derived balance
+// in a single atomic read, enforcing caller ownership. This is the read path
+// that backs GET /accounts/{id}: the store guarantees a concurrent transfer
+// cannot land between the metadata and balance portions of the read, so the
+// response reflects a consistent point in time (DESIGN.md §7).
+func (s *Service) GetAccountWithBalance(ctx context.Context, caller CallerContext, id string) (Account, money.Money, error) {
+	if err := requireCaller(caller); err != nil {
+		return Account{}, money.Money{}, err
+	}
+	acct, bal, err := s.store.AccountWithBalance(ctx, id)
+	if err != nil {
+		return Account{}, money.Money{}, err
+	}
+	if err := requireOwns(caller, acct); err != nil {
+		return Account{}, money.Money{}, err
+	}
+	return acct, bal, nil
+}
+
 // ListTransactionsInput is the cursor-based input for Service.ListTransactions.
 // Cursor is the opaque base64 token previously returned as NextCursor; empty
 // string means "first page". Limit follows DESIGN.md §7: non-positive values
@@ -364,7 +395,7 @@ func (s *Service) Transfer(ctx context.Context, caller CallerContext, rawRequest
 		return Transfer{}, err
 	}
 
-	canonical, cerr := CanonicalJSON(rawRequestBody)
+	canonical, cerr := canonicalizeRequestBody(rawRequestBody)
 	if cerr != nil {
 		err = cerr
 		return Transfer{}, err
@@ -420,7 +451,7 @@ func (s *Service) Deposit(ctx context.Context, caller CallerContext, rawRequestB
 		return Transfer{}, err
 	}
 
-	canonical, cerr2 := CanonicalJSON(rawRequestBody)
+	canonical, cerr2 := canonicalizeRequestBody(rawRequestBody)
 	if cerr2 != nil {
 		err = cerr2
 		return Transfer{}, err
@@ -480,7 +511,7 @@ func (s *Service) Withdraw(ctx context.Context, caller CallerContext, rawRequest
 		return Transfer{}, err
 	}
 
-	canonical, cerr2 := CanonicalJSON(rawRequestBody)
+	canonical, cerr2 := canonicalizeRequestBody(rawRequestBody)
 	if cerr2 != nil {
 		err = cerr2
 		return Transfer{}, err
@@ -559,6 +590,18 @@ func (s *Service) Reconcile(ctx context.Context, caller CallerContext) (Reconcil
 		PerCurrency: per,
 		DriftDetail: drift,
 	}, nil
+}
+
+// canonicalizeRequestBody wraps idempotency.CanonicalJSON so parse failures
+// surface as ledger.ErrInvalidInput. The HTTP classifier already maps that
+// sentinel to 400 invalid_input; keeping the wrapping in one place preserves
+// the public error shape after consolidating on the single canonical impl.
+func canonicalizeRequestBody(raw []byte) ([]byte, error) {
+	out, err := idempotency.CanonicalJSON(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: malformed JSON: %v", ErrInvalidInput, err)
+	}
+	return out, nil
 }
 
 func validateIdempotencyKey(k string) error {

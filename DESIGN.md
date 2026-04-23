@@ -115,7 +115,7 @@ CREATE TABLE transfers (
     idempotency_key   TEXT UNIQUE NOT NULL,
     currency          TEXT NOT NULL CHECK (length(currency) = 3),
     request_body      JSONB NOT NULL,   -- for Stripe-style idempotency replay comparison
-    response_body     BYTEA NOT NULL,   -- stored original successful response, returned verbatim on replay
+    response_body     BYTEA NOT NULL CHECK (octet_length(response_body) > 0),   -- stored original successful response, returned verbatim on replay
     created_at        TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -141,7 +141,7 @@ CREATE INDEX idx_entries_account_direction ON entries(account_id, direction) INC
 - `transfers.currency` plus the matching CHECK on `entries.currency` lifts the "same-currency both sides" invariant from application code into the database at the row level. Cross-table equality (entry currency == transfer currency == account currency) is enforced in the service layer — Postgres CHECKs can't span tables, and a trigger-based approach wouldn't translate to the in-memory store. One integration test deliberately violates this to prove the service catches it.
 - `currency` is `TEXT` with a length check, not `CHAR(3)` — `CHAR(3)` pads with spaces and `'USD' != 'USD '` footguns are real.
 - **System accounts** are seeded in a migration with fixed, committed UUIDs so tests and service code reference them statically. For the submission, only USD is seeded: `cash_in_USD` (`11111111-1111-1111-1111-111111111111`) and `cash_out_USD` (`22222222-2222-2222-2222-222222222222`). Both have `owner_id = 00000000-0000-0000-0000-000000000000` (the nil UUID). The auth middleware rejects any request whose `CallerContext.OwnerID` is the nil UUID, so the system owner is never a caller.
-- **Currency is treated as an opaque 3-char code at the server.** Per-ISO-4217 minor-unit scale enforcement (e.g., rejecting `amount_minor: 1999, currency: "JPY"` because JPY has zero minor units) is deliberately out of scope for the submission. USD is the only allowlisted currency, so scale mismatch cannot occur in practice. When FX lands (§13), a `currencies` metadata table defines per-code scale and validation moves server-side.
+- **Currency is treated as an opaque 3-char code at the server.** The **code** is validated against a USD-only allowlist (unknown codes are rejected at construction); the **scale** is not — per-ISO-4217 minor-unit enforcement (e.g., rejecting `amount_minor: 1999, currency: "JPY"` because JPY has zero minor units) is deliberately out of scope for the submission. USD is the only allowlisted currency, so scale mismatch cannot occur in practice. When FX lands (§13), a `currencies` metadata table defines per-code scale and validation moves server-side.
 
 ### Rules the ledger enforces
 
@@ -260,9 +260,9 @@ When `status` is `"drift"`, `drift_detail` contains per-account breakdowns for t
 - **No money as floats.** Eliminates a whole class of rounding-based correctness bugs.
 - **Idempotency** (§6) closes the double-charge attack surface under retries.
 - **Auth stub** — a middleware extracts `CallerContext { OwnerID, Role }` from a bearer token. For the submission, tokens are lookup keys against a small dev map mapping tokens to caller contexts; in production this would be a JWT from the real auth service (validated against a JWKS endpoint), and the ledger would not issue or manage credentials itself. MFA, password policies, and session management are explicitly _not_ this service's concern.
-- **Authorization** — every request is checked against the caller's `OwnerID`. A caller cannot read or move another owner's accounts. `/reconcile` additionally requires `Role = "admin"` — it's a global read that would otherwise leak cross-tenant balance information.
+- **Authorization** — every request is checked against the caller's `OwnerID`. A caller cannot read another owner's accounts, and cannot debit an account they don't own; crediting another owner's account is permitted — that's a normal payment. Admin (`Role = "admin"`) bypasses per-account ownership checks on every endpoint, and is additionally required to call `/reconcile` (a global read that would otherwise leak cross-tenant balance information). Admin is intended for operator tooling — ops/support reading any account, posting compensating transfers, and similar; regular users always have `Role = ""` and are strictly scoped to `OwnerID`.
 - **Structured logging without PII.** Request IDs, caller IDs, and error codes are logged; account balances and user-identifying data are not.
-- **Known exercise-scope gaps.** Two are called out explicitly rather than left implicit: (1) cross-caller idempotency-key collisions are a cross-tenant information-leak vector under global key uniqueness (§6), resolved in production by scoping uniqueness to `(caller_id, idempotency_key)`; (2) currency scale per ISO 4217 is not server-validated for the submission (§4), resolved when multi-currency support lands (§13).
+- **Known exercise-scope gaps.** Two are called out explicitly rather than left implicit: (1) cross-caller idempotency-key collisions are a cross-tenant information-leak vector under global key uniqueness (§6), resolved in production by scoping uniqueness to `(caller_id, idempotency_key)`; (2) the currency **code** is validated against a USD-only allowlist today, but per-ISO-4217 **scale** enforcement (e.g., rejecting `{amount_minor: 1999, currency: "JPY"}` because JPY has zero minor units) is deliberately out of scope (§4) and moves server-side when multi-currency support lands (§13).
 
 ### Production posture (what the deployment assumes)
 

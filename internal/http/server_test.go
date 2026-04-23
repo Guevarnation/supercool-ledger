@@ -845,6 +845,110 @@ func TestTransfers(t *testing.T) {
 }
 
 // -----------------------------------------------------------------------------
+// Byte-for-byte idempotency replay (DESIGN.md §6)
+// -----------------------------------------------------------------------------
+
+// TestIdempotencyReplay_ByteIdentical proves the §6 promise end-to-end: a
+// retry with the same Idempotency-Key and a matching request body returns the
+// response bytes of the original call, verbatim. Table-driven across all
+// three mutating endpoints.
+//
+// The assertion is bytes.Equal, not a structural compare — re-marshaling the
+// same struct can still drift across Go versions or tag changes, and the
+// whole point of storing response_body on the transfer row is to pin the
+// exact bytes the client saw the first time.
+func TestIdempotencyReplay_ByteIdentical(t *testing.T) {
+	t.Parallel()
+	env := newTestServer(t)
+
+	// Fund alice so she can run a transfer.
+	fund := map[string]any{
+		"idempotency_key": "br-fund",
+		"to_account_id":   env.aliceAcct.ID,
+		"amount_minor":    10_000,
+		"currency":        "USD",
+	}
+	if w := doRequest(t, env.server, "POST", "/deposits", "alice-token", fund,
+		"Idempotency-Key", "br-fund"); w.Code != gohttp.StatusCreated {
+		t.Fatalf("fund: %d %s", w.Code, w.Body.String())
+	}
+
+	cases := []struct {
+		name string
+		path string
+		key  string
+		body map[string]any
+	}{
+		{
+			name: "deposit",
+			path: "/deposits",
+			key:  "br-dep",
+			body: map[string]any{
+				"idempotency_key": "br-dep",
+				"to_account_id":   env.aliceAcct.ID,
+				"amount_minor":    123,
+				"currency":        "USD",
+			},
+		},
+		{
+			name: "withdrawal",
+			path: "/withdrawals",
+			key:  "br-wd",
+			body: map[string]any{
+				"idempotency_key": "br-wd",
+				"from_account_id": env.aliceAcct.ID,
+				"amount_minor":    77,
+				"currency":        "USD",
+			},
+		},
+		{
+			name: "transfer",
+			path: "/transfers",
+			key:  "br-xfer",
+			body: map[string]any{
+				"idempotency_key": "br-xfer",
+				"from_account_id": env.aliceAcct.ID,
+				"to_account_id":   env.bobAcct.ID,
+				"amount_minor":    50,
+				"currency":        "USD",
+			},
+		},
+	}
+
+	for _, c := range cases {
+		c := c
+		t.Run(c.name, func(t *testing.T) {
+			// Fresh post.
+			w1 := doRequest(t, env.server, "POST", c.path, "alice-token", c.body,
+				"Idempotency-Key", c.key)
+			if w1.Code != gohttp.StatusCreated {
+				t.Fatalf("fresh: status=%d body=%s", w1.Code, w1.Body.String())
+			}
+			first := append([]byte(nil), w1.Body.Bytes()...)
+
+			// Replay with same key and body — MUST return identical bytes.
+			w2 := doRequest(t, env.server, "POST", c.path, "alice-token", c.body,
+				"Idempotency-Key", c.key)
+			if w2.Code != gohttp.StatusCreated {
+				t.Fatalf("replay: status=%d body=%s", w2.Code, w2.Body.String())
+			}
+			second := w2.Body.Bytes()
+
+			if !bytes.Equal(first, second) {
+				t.Fatalf("replay body differs from fresh:\n  fresh  = %s\n  replay = %s",
+					string(first), string(second))
+			}
+
+			// Content-Type must still be JSON — writing raw bytes must not
+			// regress the handler's response headers.
+			if ct := w2.Header().Get("Content-Type"); ct != "application/json" {
+				t.Fatalf("replay Content-Type = %q, want application/json", ct)
+			}
+		})
+	}
+}
+
+// -----------------------------------------------------------------------------
 // GET /reconcile
 // -----------------------------------------------------------------------------
 

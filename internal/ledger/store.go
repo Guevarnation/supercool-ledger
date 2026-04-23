@@ -64,6 +64,12 @@ type Store interface {
 	CreateAccount(ctx context.Context, in NewAccountInput) (Account, error)
 	GetAccount(ctx context.Context, id string) (Account, error)
 	AccountBalance(ctx context.Context, id string) (money.Money, error)
+	// AccountWithBalance returns account metadata and the derived balance
+	// from a single atomic read (one query in Postgres; one locked section
+	// in memory). A concurrent transfer cannot land mid-read, so the
+	// returned (Account, balance) pair is always consistent with some
+	// single point in the entries log. See DESIGN.md §7.
+	AccountWithBalance(ctx context.Context, id string) (Account, money.Money, error)
 	ListEntries(ctx context.Context, params ListEntriesParams) (ListEntriesResult, error)
 	PostTransfer(ctx context.Context, in PostTransferInput) (Transfer, error)
 	// AllBalances returns one row per account, with its derived balance.

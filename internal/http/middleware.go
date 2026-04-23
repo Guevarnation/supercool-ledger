@@ -21,7 +21,28 @@ type ctxKey int
 const (
 	ctxKeyRequestID ctxKey = iota
 	ctxKeyCaller
+	ctxKeyMeta
 )
+
+// requestMeta is a request-scoped mutable container handlers use to tell the
+// logging middleware about the outcome of a mutating call. The middleware
+// attaches a fresh instance for every request; handlers mutate it in place,
+// and the deferred log call reads the final values. Pointer storage is
+// load-bearing: context.Context itself is immutable, so handlers cannot
+// thread replacement values back up to the middleware — a mutable cell
+// reached via a context pointer is the standard Go pattern for this.
+//
+// Non-mutating endpoints (GETs, probes) leave the fields empty; the logger
+// then simply omits the transfer_id / outcome attrs. DESIGN.md §11.
+type requestMeta struct {
+	// CallerID is set by authMiddleware once a principal is resolved. Kept
+	// in the meta cell (rather than read back from r.Context()) because
+	// context writes downstream of the logger are invisible to its outer
+	// defer — a shared mutable cell is the only reliable way back up.
+	CallerID   string
+	TransferID string
+	Outcome    string
+}
 
 // requestIDFrom returns the request ID attached by the requestID middleware,
 // or the empty string if none is present.
@@ -40,6 +61,29 @@ func callerFrom(ctx context.Context) (ledger.CallerContext, bool) {
 		return v, true
 	}
 	return ledger.CallerContext{}, false
+}
+
+// metaFromContext retrieves the mutable request-scoped meta attached by the
+// logging middleware. Returns nil when no meta is bound (e.g. a test that
+// bypasses the middleware); callers must nil-check before mutating.
+func metaFromContext(ctx context.Context) *requestMeta {
+	if v, ok := ctx.Value(ctxKeyMeta).(*requestMeta); ok {
+		return v
+	}
+	return nil
+}
+
+// setRequestOutcome is a small handler-side helper that populates the
+// request-scoped meta for the logging middleware. A nil meta (e.g. under a
+// test harness that does not wire the middleware) is a no-op — handlers
+// stay correct even when the logging middleware is absent.
+func setRequestOutcome(ctx context.Context, transferID, outcome string) {
+	meta := metaFromContext(ctx)
+	if meta == nil {
+		return
+	}
+	meta.TransferID = transferID
+	meta.Outcome = outcome
 }
 
 // statusRecorder wraps http.ResponseWriter so middleware can observe the
@@ -119,14 +163,19 @@ func requestIDMiddleware() func(http.Handler) http.Handler {
 }
 
 // loggingMiddleware emits one slog record per request. No body contents or
-// PII — only routing metadata + outcome. Caller owner ID is included when
-// auth has already resolved a principal.
+// PII — only routing metadata + outcome. Caller ID is included when auth
+// has already resolved a principal; transfer_id and outcome are included
+// when a mutating handler populated the request-scoped meta. The middleware
+// attaches a fresh *requestMeta to every request, so handlers can always
+// set outcome/transfer_id without a nil check. DESIGN.md §11.
 func loggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			start := time.Now()
 			rec := &statusRecorder{ResponseWriter: w}
-			next.ServeHTTP(rec, r)
+			meta := &requestMeta{}
+			ctx := context.WithValue(r.Context(), ctxKeyMeta, meta)
+			next.ServeHTTP(rec, r.WithContext(ctx))
 			dur := time.Since(start)
 
 			attrs := []any{
@@ -136,8 +185,17 @@ func loggingMiddleware(logger *slog.Logger) func(http.Handler) http.Handler {
 				slog.Int("status", rec.status),
 				slog.Int64("duration_ms", dur.Milliseconds()),
 			}
-			if c, ok := callerFrom(r.Context()); ok {
-				attrs = append(attrs, slog.String("caller_owner_id", c.OwnerID.String()))
+			if meta.CallerID != "" {
+				// caller_id matches DESIGN.md §11 verbatim. The value is
+				// the caller's owner UUID — in the stubbed-auth world each
+				// caller owns exactly one identity, so owner_id IS caller_id.
+				attrs = append(attrs, slog.String("caller_id", meta.CallerID))
+			}
+			if meta.TransferID != "" {
+				attrs = append(attrs, slog.String("transfer_id", meta.TransferID))
+			}
+			if meta.Outcome != "" {
+				attrs = append(attrs, slog.String("outcome", meta.Outcome))
 			}
 			if logger != nil {
 				logger.Info("http.request", attrs...)
@@ -166,6 +224,12 @@ func authMiddleware(tokens AuthTokens, logger *slog.Logger) func(http.Handler) h
 			if caller.OwnerID == uuid.Nil {
 				writeError(w, logger, newAPIError(http.StatusUnauthorized, "unauthenticated", "nil owner_id"))
 				return
+			}
+			// Record the caller on the request-scoped meta so the logging
+			// middleware (which sits OUTSIDE this one and thus cannot see
+			// context values we add here) still emits caller_id.
+			if meta := metaFromContext(r.Context()); meta != nil {
+				meta.CallerID = caller.OwnerID.String()
 			}
 			ctx := context.WithValue(r.Context(), ctxKeyCaller, caller)
 			next.ServeHTTP(w, r.WithContext(ctx))

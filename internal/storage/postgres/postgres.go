@@ -19,7 +19,6 @@ package postgres
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -29,6 +28,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 
+	"github.com/guevarnation/supercool-ledger/internal/idempotency"
 	"github.com/guevarnation/supercool-ledger/internal/ledger"
 	"github.com/guevarnation/supercool-ledger/internal/money"
 )
@@ -202,6 +202,57 @@ func (s *Store) AccountBalance(ctx context.Context, id string) (money.Money, err
 		return money.Money{}, wrap(err)
 	}
 	return money.New(sumMinor, currency)
+}
+
+// AccountWithBalance returns account metadata and the derived balance from a
+// single JOIN+GROUP BY — one round-trip, one server-side scan. A concurrent
+// PostTransfer commit cannot land between the metadata and balance reads,
+// satisfying DESIGN.md §7's atomic-read guarantee for GET /accounts/{id}.
+func (s *Store) AccountWithBalance(ctx context.Context, id string) (ledger.Account, money.Money, error) {
+	if err := ctx.Err(); err != nil {
+		return ledger.Account{}, money.Money{}, err
+	}
+	u, ok := parseAccountID(id)
+	if !ok {
+		return ledger.Account{}, money.Money{}, ledger.ErrAccountNotFound
+	}
+
+	const q = `
+		SELECT a.id, a.owner_id, a.currency, a.account_type, a.created_at,
+		       COALESCE(SUM(CASE WHEN e.direction = 'credit' THEN e.amount_minor
+		                         WHEN e.direction = 'debit'  THEN -e.amount_minor
+		                         ELSE 0 END), 0)::BIGINT AS balance_minor
+		FROM accounts a
+		LEFT JOIN entries e ON e.account_id = a.id
+		WHERE a.id = $1
+		GROUP BY a.id
+	`
+	var (
+		gotID    uuid.UUID
+		ownerID  string
+		currency string
+		typ      string
+		created  time.Time
+		sumMinor int64
+	)
+	if err := s.pool.QueryRow(ctx, q, u).Scan(&gotID, &ownerID, &currency, &typ, &created, &sumMinor); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return ledger.Account{}, money.Money{}, ledger.ErrAccountNotFound
+		}
+		return ledger.Account{}, money.Money{}, wrap(err)
+	}
+	acct := ledger.Account{
+		ID:        gotID.String(),
+		OwnerID:   ownerID,
+		Currency:  currency,
+		Type:      ledger.AccountType(typ),
+		CreatedAt: created,
+	}
+	bal, err := money.New(sumMinor, currency)
+	if err != nil {
+		return ledger.Account{}, money.Money{}, fmt.Errorf("postgres: account balance money: %w", err)
+	}
+	return acct, bal, nil
 }
 
 // ListEntries returns entries for an account ordered (CreatedAt DESC, ID DESC)
@@ -485,10 +536,12 @@ func (s *Store) PostTransfer(ctx context.Context, in ledger.PostTransferInput) (
 	// -- Step 6: canonicalize the incoming request body. The service layer
 	// already canonicalizes for real callers; direct callers of the store
 	// (tests, internal plumbing) may pass pre-canonical bytes. Either way,
-	// re-canonicalizing is idempotent and safe.
-	canonicalReq, err := ledger.CanonicalJSON(in.RequestBody)
+	// re-canonicalizing is idempotent and safe. We wrap the idempotency
+	// package's parse error as ledger.ErrInvalidInput so the HTTP
+	// classifier keeps mapping it to 400 invalid_input.
+	canonicalReq, err := idempotency.CanonicalJSON(in.RequestBody)
 	if err != nil {
-		return ledger.Transfer{}, err
+		return ledger.Transfer{}, fmt.Errorf("%w: malformed JSON: %v", ledger.ErrInvalidInput, err)
 	}
 
 	// -- Step 7: build the full Transfer in memory using pre-minted IDs and a
@@ -612,7 +665,7 @@ func (s *Store) PostTransfer(ctx context.Context, in ledger.PostTransferInput) (
 		// canonical form that is NOT byte-identical to CanonicalJSON() output
 		// (spacing around commas/colons differs). Re-canonicalize both sides
 		// so comparison is semantic, not bytewise-against-driver-formatting.
-		storedCanonical, err := ledger.CanonicalJSON(storedReqRaw)
+		storedCanonical, err := idempotency.CanonicalJSON(storedReqRaw)
 		if err != nil {
 			return ledger.Transfer{}, fmt.Errorf("postgres: canonicalize stored request body: %w", err)
 		}
@@ -701,48 +754,11 @@ func readEntriesForTransfer(ctx context.Context, q querier, transferID uuid.UUID
 	return out, nil
 }
 
-// responseEntry mirrors ledger.Entry but serializes money as a nested object
-// so the response JSON is self-describing. The shape matches the in-memory
-// store's response body so both stores produce byte-identical responses for
-// the same inputs (important for the idempotency replay contract).
-type responseEntry struct {
-	ID          string    `json:"id"`
-	TransferID  string    `json:"transfer_id"`
-	AccountID   string    `json:"account_id"`
-	Direction   string    `json:"direction"`
-	AmountMinor int64     `json:"amount_minor"`
-	Currency    string    `json:"currency"`
-	CreatedAt   time.Time `json:"created_at"`
-}
-
-type responseBody struct {
-	ID             string          `json:"id"`
-	IdempotencyKey string          `json:"idempotency_key"`
-	Currency       string          `json:"currency"`
-	CreatedAt      time.Time       `json:"created_at"`
-	Entries        []responseEntry `json:"entries"`
-}
-
-// marshalResponseBody produces the response JSON stored on the transfer row.
-// RequestBody and ResponseBody themselves are omitted to avoid recursion.
+// marshalResponseBody delegates to ledger.MarshalTransferResponse so the
+// Postgres store persists the exact JSON bytes the HTTP handler serves on a
+// fresh post. On a retry under the same idempotency key, those bytes are
+// returned verbatim — both stores produce byte-identical output for the
+// same inputs, as DESIGN.md §6 requires.
 func marshalResponseBody(t ledger.Transfer) ([]byte, error) {
-	entries := make([]responseEntry, len(t.Entries))
-	for i, e := range t.Entries {
-		entries[i] = responseEntry{
-			ID:          e.ID,
-			TransferID:  e.TransferID,
-			AccountID:   e.AccountID,
-			Direction:   string(e.Direction),
-			AmountMinor: e.Amount.Minor(),
-			Currency:    e.Amount.Currency(),
-			CreatedAt:   e.CreatedAt,
-		}
-	}
-	return json.Marshal(responseBody{
-		ID:             t.ID,
-		IdempotencyKey: t.IdempotencyKey,
-		Currency:       t.Currency,
-		CreatedAt:      t.CreatedAt,
-		Entries:        entries,
-	})
+	return ledger.MarshalTransferResponse(t)
 }

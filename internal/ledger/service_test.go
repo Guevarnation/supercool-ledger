@@ -21,12 +21,13 @@ import (
 // method dispatches to a per-test hook if present; otherwise it fails
 // loudly so unexpected calls are easy to diagnose.
 type fakeStore struct {
-	createAccountFn  func(ctx context.Context, in NewAccountInput) (Account, error)
-	getAccountFn     func(ctx context.Context, id string) (Account, error)
-	accountBalanceFn func(ctx context.Context, id string) (money.Money, error)
-	listEntriesFn    func(ctx context.Context, params ListEntriesParams) (ListEntriesResult, error)
-	postTransferFn   func(ctx context.Context, in PostTransferInput) (Transfer, error)
-	allBalancesFn    func(ctx context.Context) ([]AccountBalanceRow, error)
+	createAccountFn      func(ctx context.Context, in NewAccountInput) (Account, error)
+	getAccountFn         func(ctx context.Context, id string) (Account, error)
+	accountBalanceFn     func(ctx context.Context, id string) (money.Money, error)
+	accountWithBalanceFn func(ctx context.Context, id string) (Account, money.Money, error)
+	listEntriesFn        func(ctx context.Context, params ListEntriesParams) (ListEntriesResult, error)
+	postTransferFn       func(ctx context.Context, in PostTransferInput) (Transfer, error)
+	allBalancesFn        func(ctx context.Context) ([]AccountBalanceRow, error)
 }
 
 func (f *fakeStore) CreateAccount(ctx context.Context, in NewAccountInput) (Account, error) {
@@ -48,6 +49,13 @@ func (f *fakeStore) AccountBalance(ctx context.Context, id string) (money.Money,
 		return money.Money{}, errors.New("fakeStore: AccountBalance not set")
 	}
 	return f.accountBalanceFn(ctx, id)
+}
+
+func (f *fakeStore) AccountWithBalance(ctx context.Context, id string) (Account, money.Money, error) {
+	if f.accountWithBalanceFn == nil {
+		return Account{}, money.Money{}, errors.New("fakeStore: AccountWithBalance not set")
+	}
+	return f.accountWithBalanceFn(ctx, id)
 }
 
 func (f *fakeStore) ListEntries(ctx context.Context, params ListEntriesParams) (ListEntriesResult, error) {
@@ -959,40 +967,10 @@ func TestNewID_Format(t *testing.T) {
 	}
 }
 
-// -----------------------------------------------------------------------------
-// CanonicalJSON — lean coverage of sorted-key behavior
-// -----------------------------------------------------------------------------
-
-func TestCanonicalJSON_SortsKeys(t *testing.T) {
-	t.Parallel()
-
-	raw := []byte(`{  "b" : 2, "a":1  , "c": 3 }`)
-	got, err := CanonicalJSON(raw)
-	if err != nil {
-		t.Fatalf("CanonicalJSON: %v", err)
-	}
-	want := []byte(`{"a":1,"b":2,"c":3}`)
-	if !bytes.Equal(got, want) {
-		t.Fatalf("got %s, want %s", string(got), string(want))
-	}
-
-	// Same logical content but reordered keys must canonicalize to equal bytes.
-	other, err := CanonicalJSON([]byte(`{"c":3,"a":1,"b":2}`))
-	if err != nil {
-		t.Fatalf("CanonicalJSON: %v", err)
-	}
-	if !bytes.Equal(got, other) {
-		t.Fatalf("canonicalization not stable: %s vs %s", string(got), string(other))
-	}
-}
-
-func TestCanonicalJSON_RejectsMalformed(t *testing.T) {
-	t.Parallel()
-
-	if _, err := CanonicalJSON([]byte(`{not json`)); !errors.Is(err, ErrInvalidInput) {
-		t.Fatalf("want ErrInvalidInput, got %v", err)
-	}
-}
+// Canonical-JSON behavior is exercised directly in
+// internal/idempotency/canonical_test.go. The service path that consumes it
+// (Transfer/Deposit/Withdraw on a malformed body) is still covered here via
+// the invalid-input checks — see TestTransfer_Validation and friends.
 
 // -----------------------------------------------------------------------------
 // Metrics — ledger_transfer_outcomes_total, ledger_reconciliation_last_status

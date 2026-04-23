@@ -40,13 +40,13 @@ type entryResponse struct {
 	CreatedAt  time.Time   `json:"created_at"`
 }
 
-type transferResponse struct {
-	ID             string          `json:"id"`
-	IdempotencyKey string          `json:"idempotency_key"`
-	Currency       string          `json:"currency"`
-	CreatedAt      time.Time       `json:"created_at"`
-	Entries        []entryResponse `json:"entries"`
-}
+// NOTE: the JSON shape for a posted transfer (POST /transfers, /deposits,
+// /withdrawals) lives in internal/ledger/response.go next to the service.
+// The store serializes it at write time so the bytes persisted in
+// transfers.response_body match what the client received; under idempotency
+// replay the store returns those stored bytes and the handler writes them
+// verbatim (DESIGN.md §6). Keeping the shape out of this package is
+// deliberate — two definitions cannot drift on field order or tags.
 
 // listTransactionsResponse is the wire shape for GET /accounts/{id}/transactions.
 // NextCursor uses omitempty: absent/empty means the list is exhausted and the
@@ -192,8 +192,9 @@ func (s *Server) handleCreateAccount(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleGetAccount — GET /accounts/{id}. Ownership enforced in the service;
-// admins bypass. Balance is read after metadata (service pre-checks
-// ownership on GetBalance as well).
+// admins bypass. Metadata and balance are returned from a single atomic read
+// (Service.GetAccountWithBalance), so a concurrent transfer cannot land
+// between the two and produce a transiently-wrong balance (DESIGN.md §7).
 func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 	caller, aerr := mustCaller(r)
 	if aerr != nil {
@@ -205,12 +206,7 @@ func (s *Server) handleGetAccount(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.logger, newAPIError(http.StatusBadRequest, "invalid_input", "account id is required"))
 		return
 	}
-	acct, err := s.svc.GetAccount(r.Context(), caller, id)
-	if err != nil {
-		writeError(w, s.logger, err)
-		return
-	}
-	bal, err := s.svc.GetBalance(r.Context(), caller, id)
+	acct, bal, err := s.svc.GetAccountWithBalance(r.Context(), caller, id)
 	if err != nil {
 		writeError(w, s.logger, err)
 		return
@@ -313,6 +309,10 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// `start` anchors the replay-vs-success distinction below. We compute
+	// it outside the service call so the heuristic sees the full call
+	// duration, matching how service.recordTransferOutcome computes it.
+	start := time.Now()
 	tr, err := s.svc.Transfer(r.Context(), caller, canonical, ledger.PostTransferInput{
 		IdempotencyKey: key,
 		FromAccountID:  req.FromAccountID,
@@ -321,10 +321,26 @@ func (s *Server) handleTransfer(w http.ResponseWriter, r *http.Request) {
 		RequestBody:    canonical,
 	})
 	if err != nil {
+		// Outcome label mirrors ledger_transfer_outcomes_total: "failure"
+		// covers every error path, fine-grained error codes live in the
+		// response envelope and the metrics labels elsewhere.
+		setRequestOutcome(r.Context(), "", "failure")
 		writeError(w, s.logger, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toTransferResponse(tr))
+	setRequestOutcome(r.Context(), tr.ID, transferOutcome(start, tr))
+	writeTransferResponse(w, s.logger, tr)
+}
+
+// transferOutcome labels a successful Transfer/Deposit/Withdraw as either
+// a fresh "success" or an "idempotency_replay" of a previously-accepted
+// post. Mirrors service.recordTransferOutcome so the log attr and the
+// metric counter stay in lock-step. DESIGN.md §11.
+func transferOutcome(start time.Time, tr ledger.Transfer) string {
+	if ledger.IsReplay(start, tr) {
+		return "idempotency_replay"
+	}
+	return "success"
 }
 
 // handleDeposit — POST /deposits.
@@ -363,6 +379,7 @@ func (s *Server) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.logger, newAPIError(http.StatusBadRequest, "invalid_input", "malformed JSON body"))
 		return
 	}
+	start := time.Now()
 	tr, err := s.svc.Deposit(r.Context(), caller, canonical, ledger.DepositInput{
 		IdempotencyKey: key,
 		ToAccountID:    req.ToAccountID,
@@ -370,10 +387,12 @@ func (s *Server) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		RequestBody:    canonical,
 	})
 	if err != nil {
+		setRequestOutcome(r.Context(), "", "failure")
 		writeError(w, s.logger, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toTransferResponse(tr))
+	setRequestOutcome(r.Context(), tr.ID, transferOutcome(start, tr))
+	writeTransferResponse(w, s.logger, tr)
 }
 
 // handleWithdraw — POST /withdrawals.
@@ -412,6 +431,7 @@ func (s *Server) handleWithdraw(w http.ResponseWriter, r *http.Request) {
 		writeError(w, s.logger, newAPIError(http.StatusBadRequest, "invalid_input", "malformed JSON body"))
 		return
 	}
+	start := time.Now()
 	tr, err := s.svc.Withdraw(r.Context(), caller, canonical, ledger.WithdrawInput{
 		IdempotencyKey: key,
 		FromAccountID:  req.FromAccountID,
@@ -419,10 +439,12 @@ func (s *Server) handleWithdraw(w http.ResponseWriter, r *http.Request) {
 		RequestBody:    canonical,
 	})
 	if err != nil {
+		setRequestOutcome(r.Context(), "", "failure")
 		writeError(w, s.logger, err)
 		return
 	}
-	writeJSON(w, http.StatusCreated, toTransferResponse(tr))
+	setRequestOutcome(r.Context(), tr.ID, transferOutcome(start, tr))
+	writeTransferResponse(w, s.logger, tr)
 }
 
 // handleReconcile — admin-only. The service enforces the admin check; the
@@ -487,16 +509,27 @@ func toEntryResponse(e ledger.Entry) entryResponse {
 	}
 }
 
-func toTransferResponse(t ledger.Transfer) transferResponse {
-	entries := make([]entryResponse, len(t.Entries))
-	for i, e := range t.Entries {
-		entries[i] = toEntryResponse(e)
+// writeTransferResponse writes a posted/replayed transfer to w as
+// `Content-Type: application/json` with status 201 and body = tr.ResponseBody
+// verbatim. The service populates ResponseBody on both the fresh post path
+// (service marshals the response; store persists it) and the idempotency
+// replay path (store returns stored bytes). Writing those bytes here — not
+// re-marshaling the Transfer struct — is what makes DESIGN.md §6's
+// "byte-for-byte" replay contract true. If ResponseBody is empty (e.g. a
+// misconfigured store) we fall back to a marshal via the canonical helper
+// so the client still gets a well-formed response; a marshal failure at
+// this point is a programmer bug, surfaced as a generic 500.
+func writeTransferResponse(w http.ResponseWriter, logger *slog.Logger, tr ledger.Transfer) {
+	body := tr.ResponseBody
+	if len(body) == 0 {
+		var err error
+		body, err = ledger.MarshalTransferResponse(tr)
+		if err != nil {
+			writeError(w, logger, err)
+			return
+		}
 	}
-	return transferResponse{
-		ID:             t.ID,
-		IdempotencyKey: t.IdempotencyKey,
-		Currency:       t.Currency,
-		CreatedAt:      t.CreatedAt,
-		Entries:        entries,
-	}
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusCreated)
+	_, _ = w.Write(body)
 }

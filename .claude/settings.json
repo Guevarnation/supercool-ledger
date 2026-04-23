@@ -8,7 +8,26 @@
       "Bash(awk '/^## 4\\\\. Data model/,/^## 5\\\\./' /Users/guevara/PROG/supercool-ledger/DESIGN.md)",
       "Bash(awk '/^## 6\\\\./,/^## 7\\\\./' /Users/guevara/PROG/supercool-ledger/DESIGN.md)",
       "Bash(gofmt -l /Users/guevara/PROG/supercool-ledger/cmd/api/main.go)",
-      "Bash(echo \"--- EXIT: $?\")"
+      "Bash(echo \"--- EXIT: $?\")",
+      "Bash(gofmt -l .)",
+      "Bash(python3 -c \"import yaml; yaml.safe_load\\(open\\('docker-compose.yml'\\)\\); print\\('YAML parsed OK'\\)\")",
+      "Bash(grep -E \"\\\\.go$\")",
+      "Bash(docker compose *)",
+      "Bash(echo \"---exit $?\")",
+      "Bash(pip3 install *)",
+      "Bash(python3 -c \"import yaml; yaml.safe_load\\(open\\('/Users/guevara/PROG/supercool-ledger/docker-compose.yml'\\)\\); print\\('YAML OK'\\)\")",
+      "Bash(brew --prefix)",
+      "Read(//opt/homebrew/bin/**)",
+      "Bash(find / -name \"terraform\" -type f)",
+      "Bash(brew info *)",
+      "Bash(brew tap *)",
+      "Bash(terraform fmt *)",
+      "Bash(terraform init *)",
+      "Bash(terraform validate *)",
+      "Bash(echo \"fmt exit: $?\")",
+      "Bash(echo \"compose config exit: $?\")",
+      "Bash(echo \"go build exit: $?\")",
+      "Bash(gofmt -d internal/ledger/canonical.go)"
     ]
   }
 }

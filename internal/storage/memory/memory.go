@@ -10,7 +10,6 @@ package memory
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"fmt"
 	"sync"
 	"time"
@@ -121,6 +120,24 @@ func (s *Store) AccountBalance(ctx context.Context, id string) (money.Money, err
 		return money.Money{}, ledger.ErrAccountNotFound
 	}
 	return s.balanceLocked(acct), nil
+}
+
+// AccountWithBalance returns account metadata and the derived balance under a
+// single critical section. Taking s.mu once (rather than GetAccount+
+// AccountBalance in series) makes the read atomic with respect to concurrent
+// PostTransfer calls: a transfer cannot land between reading the metadata and
+// computing the balance. See DESIGN.md §7.
+func (s *Store) AccountWithBalance(ctx context.Context, id string) (ledger.Account, money.Money, error) {
+	if err := ctx.Err(); err != nil {
+		return ledger.Account{}, money.Money{}, err
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	acct, ok := s.accounts[id]
+	if !ok {
+		return ledger.Account{}, money.Money{}, ledger.ErrAccountNotFound
+	}
+	return acct, s.balanceLocked(acct), nil
 }
 
 // balanceLocked computes the derived balance. Caller must hold s.mu.
@@ -357,47 +374,11 @@ func cloneBytes(b []byte) []byte {
 	return out
 }
 
-// responseEntry mirrors ledger.Entry but serializes money as a nested object
-// so the response JSON is self-describing.
-type responseEntry struct {
-	ID          string    `json:"id"`
-	TransferID  string    `json:"transfer_id"`
-	AccountID   string    `json:"account_id"`
-	Direction   string    `json:"direction"`
-	AmountMinor int64     `json:"amount_minor"`
-	Currency    string    `json:"currency"`
-	CreatedAt   time.Time `json:"created_at"`
-}
-
-type responseBody struct {
-	ID              string          `json:"id"`
-	IdempotencyKey  string          `json:"idempotency_key"`
-	Currency        string          `json:"currency"`
-	CreatedAt       time.Time       `json:"created_at"`
-	Entries         []responseEntry `json:"entries"`
-}
-
-// marshalResponseBody produces the canonical response JSON stored on the
-// transfer row. RequestBody and ResponseBody themselves are omitted to
-// avoid recursion.
+// marshalResponseBody delegates to ledger.MarshalTransferResponse so the
+// in-memory store writes the same bytes the HTTP handler serves on both
+// fresh posts and replays. The canonical response shape is owned by the
+// ledger package (see internal/ledger/response.go); this store exists only
+// to persist those bytes and replay them verbatim under idempotency.
 func marshalResponseBody(t ledger.Transfer) ([]byte, error) {
-	entries := make([]responseEntry, len(t.Entries))
-	for i, e := range t.Entries {
-		entries[i] = responseEntry{
-			ID:          e.ID,
-			TransferID:  e.TransferID,
-			AccountID:   e.AccountID,
-			Direction:   string(e.Direction),
-			AmountMinor: e.Amount.Minor(),
-			Currency:    e.Amount.Currency(),
-			CreatedAt:   e.CreatedAt,
-		}
-	}
-	return json.Marshal(responseBody{
-		ID:             t.ID,
-		IdempotencyKey: t.IdempotencyKey,
-		Currency:       t.Currency,
-		CreatedAt:      t.CreatedAt,
-		Entries:        entries,
-	})
+	return ledger.MarshalTransferResponse(t)
 }

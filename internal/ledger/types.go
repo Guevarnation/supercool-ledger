@@ -101,7 +101,7 @@ type NewAccountInput struct {
 }
 
 // PostTransferInput is the input to PostTransfer. RequestBody MUST be
-// canonical JSON (service layer produces this; see ledger.CanonicalJSON).
+// canonical JSON (service layer produces this via idempotency.CanonicalJSON).
 type PostTransferInput struct {
 	IdempotencyKey string
 	FromAccountID  string

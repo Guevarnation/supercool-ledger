@@ -7,7 +7,7 @@ Step by step Summary:
 
 1. Started in claude web, where i outlines my solution to the problem and claude help me write a comprehensive plan in design.md
 2. After i was happy with design.md i created a new golang project with empty files mentioned in design.md
-3. I then prompted claude code to point out any weaknesses/ambiguities in my plan, i did this for 2 iterations.
+3. I then prompted claude code to point out any weaknesses/ambiguities in my plan, then researched best solution to problems pointed out and updated design.md, I did this for 2 iterations.
 4. Once design i started implementing package per package as outlined in design.md and ran test once implmentation was finished.
 5. Finished implementing all code and moved on to dockerfile, docker-compose, terraform.
 
@@ -609,3 +609,87 @@ Integration (-tags integration): all 18 postgres subtests pass in 5.17s, includi
 FOLLOWUPS.md
 Now a historical log — only remaining item is the non-code infra artifacts (Dockerfile, docker-compose.yml, Makefile, infra/terraform/).
 "
+
+## Phase 3
+
+After i finished implementing the code with the help of claude code i ran the /init command to generate a claude.md file to give context to every new conversation with claude in this repo, then i moved on to implementing missing files from design.md like dockerfile and terraform from a new conversation. also audited code to find any inconsistencies between current code and design.md
+i started a new conversation with claude code
+
+### Prompt 3.1
+
+"deploy an agent to implement remaining files following @DESIGN.md  
+Dockerfile, docker-compose.yml, Makefile, infra/terraform/.
+
+and after agent is finished deploy 6 agents to verify current codebase correctly alligns with @DESIGN.md return to me any inconstencies"
+
+**Response**
+MAJOR
+
+1. GET /accounts/{id} is not atomic (§7)
+
+Claim (§7:250): "single JOIN + GROUP BY query, not two separate reads. A concurrent transfer cannot land between the reads and produce a transiently-wrong balance."
+Actual: handlers.go:208-217 calls GetAccount then GetBalance sequentially; service.go:187-214 has GetBalance itself re-fetching the account first — three sequential reads, no transaction.
+Impact: The atomicity guarantee called out by name in §7 is broken. A concurrent transfer can land between reads and produce the exact "transiently-wrong balance" the design claims is impossible. 2. Cached response_body BYTEA is dead storage (§6)
+
+Claim (§6:198): replay "returns the stored response unchanged — byte-for-byte". Migration 0001_initial.up.sql:17-21 explicitly justifies BYTEA over JSONB for exactly this reason.
+Actual: On replay, handlers.go:327, 376, 425 call writeJSON(w, 201, toTransferResponse(tr)) — they re-marshal the struct. Grep ResponseBody in internal/http/\*.go → zero hits.
+Impact: The whole BYTEA column exists to defend against marshaling drift, yet no handler ever uses it. Any future tweak to the transfer response shape silently breaks the byte-for-byte replay contract.
+MINOR 3. Two parallel CanonicalJSON implementations (§6) — internal/idempotency/canonical.go:27 and internal/ledger/canonical.go:18 differ on HTML-escaping and json.Number handling. The handler-layer canonicalization is effectively discarded because the service re-canonicalizes both sides with the ledger variant. Not a correctness bug today, but drift-prone.
+
+4. Mutating-request logs omit transfer_id and outcome (§11) — §11:346 promises "request ID, caller ID, transfer ID, and outcome on every mutating request". middleware.go:132-141 logs request_id/method/path/status/duration_ms/caller_owner_id only. outcome goes to the Prometheus counter but never to the log record. Caller attr is named caller_owner_id, not caller_id — naming drift.
+
+5. Transfer "to-side" ownership not checked (§8) — §8:263 says "cannot read or move another owner's accounts"; service.go:351 only requireOwns on the from-side. Normal fintech behavior (you can send to anyone), but the §8 wording is ambiguous — tighten the doc or the check.
+
+6. Admin bypass broader than §8 implies — §8 scopes the admin exception to /reconcile, but service.go:150-152 (requireOwns) lets admin read any owner's account/transactions and move funds. Either broaden §8 wording or narrow the admin bypass.
+
+7. Currency code is validated, scale is not (§8) — §8:265 says "currency scale per ISO 4217 is not server-validated". Strictly true for scale, but the currency code IS validated (money.New). Doc clarity only — behavior matches intent.
+
+8. Extra schema CHECK not shown in §4 — migrations/0001_initial.up.sql:21 adds CHECK (octet_length(response_body) > 0) beyond §4's schema snippet. Strictly stronger; doc drift only.
+
+Clean sections
+§4 data model — schema, indexes, seed UUIDs, two-entry rule, immutability, derived balance, int64 minor units, system-account posting, nil-UUID rejection, cross-table currency enforcement in service layer: all verified.
+§5 concurrency — self-transfer pre-lock rejection, FOR UPDATE ORDER BY id, single-mutex memory store, no optimistic/serializable/actor patterns, ReadCommitted explicit, 200×25 torture test present: all verified.
+§3 dependencies + §10 testing — only the four declared direct deps, testcontainers confined to //go:build integration files, all four metrics wired through the shared registry, request-ID middleware handles both parse paths, 100-goroutine idempotency test at storagetest/suite.go:795-874: all verified.
+Recommended priority
+Fix 1 and 2 (MAJOR, cheap): 1 is a one-query consolidation in the postgres store + a single service call; 2 is wiring tr.ResponseBody through toTransferResponse to the handler on the replay path (or deleting the BYTEA column if the design narrative is the one that should change). 3 and 4 are small quality wins. 5-8 are doc-vs-code wording decisions, not bugs.
+
+## Prompt 3.2
+
+deploy 2 agents each solving a MAJOR problem like:
+
+1. GET /accounts/{id} is not atomic (§7)
+2. Cached response_body BYTEA is dead storage (§6)
+
+then deploy an agent to fix problems 3-4 and and after all agents is finished deploy a test agent to run test and return to me a summary of current state. is everything working as intened in @DESIGN.md ?
+
+for problems 5-8 align code with @DESIGN.md or update relevant part @DESIGN.md
+
+**Response**
+Final state
+Verdict: everything works as intended in DESIGN.md.
+
+Test results
+go build, go vet: clean
+Unit tests: 6 packages, all passing
+Integration tests (-tags integration, Docker): passing in 8.45s — includes the concurrency torture test and the 100-goroutine idempotency test
+gofmt -l: 5 files flagged, all pre-existing drift from before this session; no new drift introduced
+Smoke test (live server, end-to-end)
+Deposit + replay with same Idempotency-Key: both responses 201, identical 695 bytes — §6 byte-for-byte guarantee verified live
+GET /accounts/A returns metadata + balance in one JSON envelope ("balance":{"amount_minor":7000,"currency":"USD"}) — §7 atomic read verified
+Cross-tenant GET /accounts/A as user-2 → 403 forbidden
+/reconcile as admin → status: balanced
+Transfer log line carries all three §11-required attrs:
+
+{"msg":"http.request","request_id":"e50677...","method":"POST","path":"/transfers",
+"status":201,"caller_id":"bbbb...","transfer_id":"1bc036...","outcome":"success"}
+/metrics exposes ledger_transfer_outcomes_total, ledger_reconciliation_last_status, http_requests_total, http_request_duration_seconds
+What landed this session
+MAJOR §7 — atomic GET /accounts/{id} via new Store.AccountWithBalance (one JOIN + GROUP BY in Postgres; one locked section in memory)
+MAJOR §6 — transferResponse shape moved to internal/ledger/response.go; stores persist the exact bytes and return them verbatim on replay; handlers use writeTransferResponse
+MINOR §6 — consolidated onto idempotency.CanonicalJSON; internal/ledger/canonical.go now holds only reconcile types
+MINOR §11 — added requestMeta cell threaded via context; mutating handlers populate transfer_id/outcome; middleware renamed caller_owner_id → caller_id
+§5-8 wording — tightened DESIGN.md on to-side ownership, admin bypass scope, currency code-vs-scale, and the octet_length CHECK
+Deployment scaffolding — Dockerfile (linux/arm64 pinned), docker-compose.yml (postgres + golang-migrate + api), Makefile, and ~1.2k LOC of Terraform under infra/terraform/
+Known deferred items
+Pre-existing gofmt drift in 5 files (from before this session) — worth a single gofmt -w pass when you want it
+Rate limiting, transactional outbox, FX, hold/auth/capture — all called out as "future work" in DESIGN.md §13, no action expected

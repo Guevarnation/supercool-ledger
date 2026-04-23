@@ -1,0 +1,70 @@
+# SuperCool Finances ledger — local dev stack.
+#
+# Three services, composed per DESIGN.md §3:
+#   postgres  — the database
+#   migrate   — one-shot migrator; runs to completion before api starts
+#   api       — the Go binary (built from ./Dockerfile)
+#
+# Migrations are deliberately a separate step, not embedded in the app
+# binary — it mirrors how production runs them (ECS pre-deploy task /
+# CodeBuild step) and keeps "app running" and "schema ready" independently
+# observable.
+#
+# Credentials below are dev-only. Production loads DATABASE_URL from AWS
+# Secrets Manager via the ECS task definition (see infra/terraform/).
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ledger
+      POSTGRES_PASSWORD: ledger
+      POSTGRES_DB: ledger_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ledger -d ledger_dev"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
+  migrate:
+    image: migrate/migrate:latest
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./migrations:/migrations:ro
+    # sslmode=disable is correct for local compose; production uses rds-ca
+    # bundled trust, configured at the DATABASE_URL level in Secrets Manager.
+    command:
+      - "-path=/migrations"
+      - "-database=postgres://ledger:ledger@postgres:5432/ledger_dev?sslmode=disable"
+      - "up"
+    restart: "no"
+
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      DATABASE_URL: "postgres://ledger:ledger@postgres:5432/ledger_dev?sslmode=disable"
+      PORT: "8080"
+      LOG_LEVEL: "info"
+      LOG_FORMAT: "json"
+    ports:
+      - "8080:8080"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+    driver: local
